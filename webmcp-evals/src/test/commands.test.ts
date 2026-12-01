@@ -9,6 +9,7 @@ import {
   getProgressBar,
   generateConsoleSummaryTable,
   generateSimulationSummaryTable,
+  resolveCodeModeOption,
   resolveExtensionCliOptions,
   warnIgnoredExtensionFlags,
 } from "../commands/index.js";
@@ -495,5 +496,34 @@ describe("generateSimulationSummaryTable", () => {
 
     assert.strictEqual(runRows[0][2], "3");
     assert.strictEqual(runRows[0][3], "error");
+  });
+});
+
+describe("resolveCodeModeOption", () => {
+  it("returns false when --codemode is not set", () => {
+    assert.strictEqual(resolveCodeModeOption({}), false);
+  });
+
+  it("returns true for valid --codemode usage", () => {
+    assert.strictEqual(resolveCodeModeOption({ codemode: true }), true);
+    assert.strictEqual(
+      resolveCodeModeOption({ codemode: true, backend: "vercel" }, { allowBackendCheck: true }),
+      true,
+    );
+  });
+
+  it("rejects --codemode combined with --extension", () => {
+    assert.throws(
+      () => resolveCodeModeOption({ codemode: true, extension: "WebMCP Extension" }),
+      /Cannot combine --codemode with --extension/,
+    );
+  });
+
+  it("rejects --codemode with non-vercel backend when allowBackendCheck is true", () => {
+    assert.throws(
+      () =>
+        resolveCodeModeOption({ codemode: true, backend: "gemini" }, { allowBackendCheck: true }),
+      /--codemode requires --backend vercel/,
+    );
   });
 });

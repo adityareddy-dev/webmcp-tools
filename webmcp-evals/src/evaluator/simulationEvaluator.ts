@@ -50,6 +50,13 @@ import {
 } from "./browser.js";
 import { DEFAULT_TIMEOUT_MS } from "./browserEvaluator.js";
 import {
+  type CodeModeCreateOptions,
+  type CodeModeModule,
+  type CodeModeSession,
+  createCodeModeSession,
+  runCodeModeTurn,
+} from "../codemode/index.js";
+import {
   type AgentExtensionController,
   connectExtensionController,
   describeExtensionBrowser,
@@ -138,6 +145,14 @@ export type SimulationDependencies = {
   launchBrowser?: () => Promise<Browser>;
   connectExtensionController?: () => Promise<AgentExtensionController>;
   createRegistry?: (page: BrowserPage) => SimulationRegistry;
+  createCodeModeSession?: (
+    page: BrowserPage,
+    url: string,
+    options?: CodeModeCreateOptions,
+  ) => Promise<{
+    session: CodeModeSession;
+    module: Pick<CodeModeModule, "formatResult" | "toolDefinitions">;
+  }>;
   runConversation?: (request: ConversationRequest) => Promise<ConversationResult>;
   simulateUserTurn?: ConversationDependencies["simulateUserTurn"];
   judgeSimulation?: (
@@ -368,6 +383,7 @@ async function runOneSimulation(
   let context: BrowserContext | undefined;
   let registry: SimulationRegistry | undefined;
   let recorder: PageToolCallRecorder | undefined;
+  let codemodeConsoleErrors: BrowserConsoleError[] = [];
   let setupCalls: ToolCallOutcome[] | undefined;
   let conversation: ConversationResult | undefined;
   let assertionResults: DomAssertionResult[] | undefined;
@@ -376,6 +392,7 @@ async function runOneSimulation(
     const errors = [
       ...(registry?.getBrowserConsoleErrors?.() || []),
       ...(recorder?.getBrowserConsoleErrors() || []),
+      ...codemodeConsoleErrors,
     ];
     return errors.length > 0 ? { browserConsoleErrors: errors } : {};
   };
@@ -459,13 +476,46 @@ async function runOneSimulation(
     }
 
     let extensionTurns: ReturnType<typeof createExtensionTurnRunner> | undefined;
+    let codeModeTurnRunner: ((turn: AgentTurnInput) => Promise<AgentTurnResult>) | undefined;
     if (runtime.kind === "extension") {
       // Attach telemetry AFTER setup so setup tool calls are never credited to the agent.
       recorder = PageToolCallRecorder.attach(page);
       extensionTurns = createExtensionTurnRunner(runtime.controller, recorder, config);
+    } else if (config.codemode) {
+      if (!models.agent) {
+        throw new Error("code-mode simulation requires an agent model, but none is available");
+      }
+      const agentModel = models.agent;
+      const openCodeMode = dependencies.createCodeModeSession || createCodeModeSession;
+      // Attach AFTER setup so CodeMode sees the post-setup page and tools, and reuse one
+      // session across turns so knownPages() carries over across the conversation.
+      const { session, module } = await openCodeMode(page, config.url, {
+        toolTimeoutMs: timeoutMs,
+      });
+      let invocationSeq = 1;
+      codeModeTurnRunner = async (turnRequest: AgentTurnInput): Promise<AgentTurnResult> => {
+        const turn = await runCodeModeTurn(
+          {
+            ...turnRequest,
+            session,
+            model: agentModel,
+            page,
+            nextInvocationSeq: () => invocationSeq++,
+          },
+          {
+            formatResult: module.formatResult,
+            toolDefinitions: module.toolDefinitions,
+          },
+        );
+        if (turn.browserConsoleErrors?.length) {
+          codemodeConsoleErrors.push(...turn.browserConsoleErrors);
+        }
+        return turn;
+      };
     }
     const conversationDependencies: ConversationDependencies = {
       ...(extensionTurns ? { runAgentTurn: extensionTurns.runAgentTurn } : {}),
+      ...(codeModeTurnRunner ? { runAgentTurn: codeModeTurnRunner } : {}),
       ...(dependencies.simulateUserTurn ? { simulateUserTurn: dependencies.simulateUserTurn } : {}),
     };
     const conversationOf =
@@ -661,7 +711,7 @@ export async function executeSimulations(
     onEvent?.({
       type: "start",
       total: simulations.length * runs,
-      message: `Running ${simulations.length} simulation(s) against ${config.url} (${runs} run(s))`,
+      message: `Running ${simulations.length} simulation(s) against ${config.url}${config.codemode ? " in code mode" : ""} (${runs} run(s))`,
     });
     runtime = { kind: "bundled", browser: await openBrowser() };
   }
